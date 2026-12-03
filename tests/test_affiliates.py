@@ -161,6 +161,62 @@ class AffiliateAdminTests(unittest.TestCase):
         finally:
             web.JOBS.pop("j-test-coupon", None)
 
+    def _order(self, affiliate, amount=10000):
+        return {"out_trade_no": "LP-T1", "affiliate_id": affiliate["id"],
+                "affiliate_bps": round(affiliate["commission_rate"] * 100),
+                "amount_cents": amount, "affiliate_campaign": ""}
+
+    def _settle(self, order):
+        conn = affiliates._connect()
+        try:
+            affiliates.settle_paid_order(conn, order)
+            conn.commit()
+            return [dict(r) for r in conn.execute(
+                "SELECT order_no,affiliate_id,amount_cents,commission_bps FROM affiliate_commissions ORDER BY id")]
+        finally:
+            conn.close()
+
+    def test_two_level_commission_splits_difference_to_parent(self):
+        parent = affiliates.create_affiliate("上级", code="PARENT1", commission_rate=20)
+        sub = affiliates.create_sub_affiliate(parent["id"], "下级", code="CHILD1", commission_rate=12)
+        self.assertEqual(sub["parent_id"], parent["id"])
+        rows = self._settle(self._order(sub))
+        self.assertEqual([(r["affiliate_id"], r["amount_cents"]) for r in rows],
+                         [(sub["id"], 1200), (parent["id"], 800)])
+        self.assertEqual(rows[1]["order_no"], "LP-T1#L2")
+
+    def test_same_rate_or_top_level_order_has_no_override(self):
+        parent = affiliates.create_affiliate("上级", code="PARENT2", commission_rate=20)
+        sub = affiliates.create_sub_affiliate(parent["id"], "下级", code="CHILD2", commission_rate=20)
+        self.assertEqual(len(self._settle(self._order(sub))), 1)
+
+    def test_sub_rate_cannot_exceed_parent_and_only_two_levels(self):
+        parent = affiliates.create_affiliate("上级", code="PARENT3", commission_rate=10)
+        with self.assertRaises(ValueError):
+            affiliates.create_sub_affiliate(parent["id"], "超标", commission_rate=10.5)
+        sub = affiliates.create_sub_affiliate(parent["id"], "下级", commission_rate=5)
+        with self.assertRaises(ValueError):
+            affiliates.create_sub_affiliate(sub["id"], "三级", commission_rate=1)
+
+    def test_portal_sub_affiliate_endpoints(self):
+        parent = affiliates.create_affiliate("上级", code="PARENT4", commission_rate=15)
+        headers = {"Authorization": f"Bearer {parent['portal_token']}"}
+        self.assertTrue(self.client.get("/api/affiliate/me", headers=headers).json()["can_recruit"])
+        created = self.client.post("/api/affiliate/subs", headers=headers,
+                                   json={"name": "渠道A", "commission_rate": 8})
+        self.assertEqual(created.status_code, 200)
+        sub_headers = {"Authorization": f"Bearer {created.json()['portal_token']}"}
+        self.assertFalse(self.client.get("/api/affiliate/me", headers=sub_headers).json()["can_recruit"])
+        self.assertEqual(self.client.post("/api/affiliate/subs", headers=sub_headers,
+                                          json={"name": "三级", "commission_rate": 1}).status_code, 400)
+        self.assertEqual(len(self.client.get("/api/affiliate/subs", headers=headers).json()["subs"]), 1)
+        too_high = self.client.patch(f"/api/affiliate/subs/{created.json()['id']}", headers=headers,
+                                     json={"commission_rate": 16})
+        self.assertEqual(too_high.status_code, 400)
+        stopped = self.client.patch(f"/api/affiliate/subs/{created.json()['id']}", headers=headers,
+                                    json={"active": False})
+        self.assertFalse(stopped.json()["active"])
+
 
 if __name__ == "__main__":
     unittest.main()

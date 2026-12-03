@@ -116,6 +116,8 @@ def _connect():
     affiliate_columns = {row["name"] for row in conn.execute("PRAGMA table_info(affiliates)")}
     if "portal_token_hash" not in affiliate_columns:
         conn.execute("ALTER TABLE affiliates ADD COLUMN portal_token_hash TEXT")
+    if "parent_id" not in affiliate_columns:
+        conn.execute("ALTER TABLE affiliates ADD COLUMN parent_id INTEGER REFERENCES affiliates(id)")
     return conn
 
 
@@ -296,15 +298,109 @@ def settle_paid_order(conn: sqlite3.Connection, order):
     bps = order["affiliate_bps"]
     if not affiliate_id or bps is None:
         return
-    amount = (int(order["amount_cents"]) * int(bps) + 5000) // 10000
-    if amount <= 0:
-        return
     now = int(time.time())
-    conn.execute("""INSERT OR IGNORE INTO affiliate_commissions
-        (order_no,affiliate_id,campaign,basis_cents,commission_bps,amount_cents,status,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,'pending',?,?)""",
-        (order["out_trade_no"], affiliate_id, order["affiliate_campaign"] or "",
-         order["amount_cents"], bps, amount, now, now))
+    campaign = order["affiliate_campaign"] or ""
+    amount = (int(order["amount_cents"]) * int(bps) + 5000) // 10000
+    if amount > 0:
+        conn.execute("""INSERT OR IGNORE INTO affiliate_commissions
+            (order_no,affiliate_id,campaign,basis_cents,commission_bps,amount_cents,status,created_at,updated_at)
+            VALUES(?,?,?,?,?,?,'pending',?,?)""",
+            (order["out_trade_no"], affiliate_id, campaign,
+             order["amount_cents"], bps, amount, now, now))
+    # 二级推广员成单：上级拿自己费率与下级费率的差额（两人合计不超过上级费率）。
+    parent = conn.execute("""SELECT p.id, p.commission_bps FROM affiliates a
+        JOIN affiliates p ON p.id=a.parent_id WHERE a.id=? AND p.active=1""",
+        (affiliate_id,)).fetchone()
+    if parent:
+        override_bps = int(parent["commission_bps"]) - int(bps)
+        override = (int(order["amount_cents"]) * override_bps + 5000) // 10000
+        if override_bps > 0 and override > 0:
+            conn.execute("""INSERT OR IGNORE INTO affiliate_commissions
+                (order_no,affiliate_id,campaign,basis_cents,commission_bps,amount_cents,status,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,'pending',?,?)""",
+                (order["out_trade_no"] + OVERRIDE_SUFFIX, parent["id"], campaign,
+                 order["amount_cents"], override_bps, override, now, now))
+
+
+OVERRIDE_SUFFIX = "#L2"
+MAX_SUB_AFFILIATES = 50
+
+
+def _check_rate(value, ceiling_bps: int) -> int:
+    try:
+        rate = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("佣金比例须为数字") from None
+    bps = round(rate * 100)
+    if not 0 <= bps <= ceiling_bps:
+        raise ValueError("下级佣金比例须在 0 到你自己的比例（%g%%）之间" % (ceiling_bps / 100))
+    return bps
+
+
+def create_sub_affiliate(parent_id: int, name: str, email: str = "",
+                         code: str | None = None, commission_rate: float = 0.0):
+    name = (name or "").strip()
+    email = (email or "").strip()
+    if not name or len(name) > 100 or len(email) > 254:
+        raise ValueError("下级姓名必填且不超过 100 字，邮箱不超过 254 字")
+    code = _normalize_code(code) if code else "P" + secrets.token_hex(5).upper()
+    portal_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(portal_token.encode("utf-8")).hexdigest()
+    with closing(_connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        parent = conn.execute("SELECT * FROM affiliates WHERE id=? AND active=1", (parent_id,)).fetchone()
+        if not parent:
+            raise ValueError("推广员不存在或已停用")
+        if parent["parent_id"] is not None:
+            raise ValueError("只支持两级分销，下级推广员不能再发展下级")
+        bps = _check_rate(commission_rate, parent["commission_bps"])
+        count = conn.execute("SELECT COUNT(*) FROM affiliates WHERE parent_id=?", (parent_id,)).fetchone()[0]
+        if count >= MAX_SUB_AFFILIATES:
+            raise ValueError("下级推广员数量已达上限（%d）" % MAX_SUB_AFFILIATES)
+        cursor = conn.execute(
+            "INSERT INTO affiliates(name,email,code,commission_bps,portal_token_hash,created_at,parent_id) VALUES(?,?,?,?,?,?,?)",
+            (name, email, code, bps, token_hash, int(time.time()), parent_id))
+        row = conn.execute("SELECT * FROM affiliates WHERE id=?", (cursor.lastrowid,)).fetchone()
+    result = _affiliate_dict(row)
+    result["portal_token"] = portal_token
+    return result
+
+
+def list_sub_affiliates(parent_id: int):
+    with closing(_connect()) as conn:
+        rows = conn.execute("""SELECT a.*,
+            (SELECT COUNT(*) FROM affiliate_clicks c WHERE c.affiliate_id=a.id) AS click_count,
+            (SELECT COUNT(*) FROM affiliate_commissions m WHERE m.affiliate_id=a.id) AS order_count,
+            (SELECT COALESCE(SUM(amount_cents),0) FROM affiliate_commissions m
+                WHERE m.affiliate_id=a.id AND m.status != 'reversed') AS earned_cents,
+            (SELECT COALESCE(SUM(o.amount_cents),0) FROM affiliate_commissions o
+                WHERE o.affiliate_id=? AND o.status != 'reversed' AND EXISTS
+                  (SELECT 1 FROM affiliate_commissions s
+                   WHERE s.affiliate_id=a.id AND s.order_no || ? = o.order_no)) AS parent_earned_cents
+            FROM affiliates a WHERE a.parent_id=? ORDER BY a.id DESC""",
+            (parent_id, OVERRIDE_SUFFIX, parent_id)).fetchall()
+    return [_affiliate_dict(row) for row in rows]
+
+
+def update_sub_affiliate(parent_id: int, sub_id: int, *, active: bool | None = None,
+                         commission_rate: float | None = None):
+    with closing(_connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        parent = conn.execute("SELECT commission_bps FROM affiliates WHERE id=?", (parent_id,)).fetchone()
+        sub = conn.execute("SELECT id FROM affiliates WHERE id=? AND parent_id=?", (sub_id, parent_id)).fetchone()
+        if not parent or not sub:
+            return None
+        updates, values = [], []
+        if active is not None:
+            updates.append("active=?"); values.append(int(active))
+        if commission_rate is not None:
+            updates.append("commission_bps=?")
+            values.append(_check_rate(commission_rate, parent["commission_bps"]))
+        if not updates:
+            raise ValueError("至少提供一个要更新的字段")
+        values.append(sub_id)
+        conn.execute(f"UPDATE affiliates SET {', '.join(updates)} WHERE id=?", values)
+        return _affiliate_dict(conn.execute("SELECT * FROM affiliates WHERE id=?", (sub_id,)).fetchone())
 
 
 def _coupon_code(code: str) -> str:

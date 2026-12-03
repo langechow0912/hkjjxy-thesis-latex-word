@@ -29,6 +29,22 @@
         <div class="stat"><span>已结算佣金</span><strong id="paidTotal">¥0.00</strong></div>
       </section>
       <section class="panel">
+        <div class="section-head"><h2>我的推广链接</h2></div>
+        <div class="field"><input id="refLink" readonly></div>
+        <button class="btn" id="copyLink" type="button">复制链接</button>
+      </section>
+      <section class="panel" id="subPanel" hidden>
+        <div class="section-head"><h2>下级推广员（最多两级）</h2></div>
+        <p class="muted">下级成单时，你获得「你的比例 − 下级比例」的差额佣金，下级获得自己的比例；两人合计不超过你的比例。下级不能再发展下级。</p>
+        <form id="subForm">
+          <div class="field"><label for="subName">姓名</label><input id="subName" maxlength="100" required></div>
+          <div class="field"><label for="subRate">下级佣金比例（%，不超过你自己的比例）</label><input id="subRate" type="number" min="0" step="0.1" required></div>
+          <button class="btn primary" type="submit">创建下级并生成推广链接</button>
+        </form>
+        <p class="message" id="subMessage" role="status"></p>
+        <div class="table-wrap"><table><thead><tr><th>姓名</th><th>推广链接</th><th>比例</th><th>点击</th><th>订单</th><th>其佣金</th><th>我的差额佣金</th><th>状态</th></tr></thead><tbody id="subRows"></tbody></table></div>
+      </section>
+      <section class="panel">
         <div class="section-head"><h2>申请提现</h2></div>
         <p class="muted">申请将锁定当前全部已审核可提现佣金。管理员审核后手动转账，并登记转账凭证。</p>
         <form id="withdrawForm">

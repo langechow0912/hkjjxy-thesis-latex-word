@@ -14,10 +14,35 @@ async function portalApi(url, options = {}) {
 
 function money(cents) { return `¥${(Number(cents || 0) / 100).toFixed(2)}`; }
 
+function refUrl(code) { return `${location.origin}/r/${encodeURIComponent(code)}`; }
+
+async function loadSubs() {
+  const body = $("subRows"); body.replaceChildren();
+  const subs = (await portalApi("/api/affiliate/subs")).subs;
+  if (!subs.length) {
+    const tr = document.createElement("tr"), td = document.createElement("td");
+    td.textContent = "暂无下级推广员"; td.colSpan = 8; tr.append(td); body.append(tr);
+  }
+  for (const sub of subs) {
+    const tr = document.createElement("tr");
+    for (const value of [sub.name, refUrl(sub.code), `${sub.commission_rate}%`, sub.click_count,
+        sub.order_count, money(sub.earned_cents), money(sub.parent_earned_cents), sub.active ? "启用" : "已停用"]) {
+      const td = document.createElement("td"); td.textContent = value; tr.append(td);
+    }
+    body.append(tr);
+  }
+}
+
 async function loadPortal() {
   try {
     const data = await portalApi("/api/affiliate/me");
     $("loginPanel").hidden = true; $("dashboard").hidden = false;
+    $("refLink").value = refUrl(data.affiliate.code);
+    $("subPanel").hidden = !data.can_recruit;
+    if (data.can_recruit) {
+      $("subRate").max = data.affiliate.commission_rate;
+      await loadSubs();
+    }
     $("affiliateName").textContent = `${data.affiliate.name} · 推广码 ${data.affiliate.code}`;
     $("pendingTotal").textContent = money(data.pending_cents);
     $("availableTotal").textContent = money(data.available_cents);
@@ -61,6 +86,25 @@ $("withdrawForm").addEventListener("submit", async (event) => {
   } catch (error) {
     $("withdrawMessage").classList.add("error"); $("withdrawMessage").textContent = error.message;
   } finally { button.disabled = false; }
+});
+
+$("copyLink").addEventListener("click", async () => {
+  try { await navigator.clipboard.writeText($("refLink").value); } catch { $("refLink").select(); document.execCommand("copy"); }
+});
+
+$("subForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const message = $("subMessage");
+  try {
+    const sub = await portalApi("/api/affiliate/subs", {method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({name: $("subName").value.trim(), commission_rate: Number($("subRate").value)})});
+    message.classList.remove("error");
+    message.textContent = `已创建「${sub.name}」。推广链接：${refUrl(sub.code)}　登录令牌（仅显示一次，请转交对方）：${sub.portal_token}`;
+    event.target.reset(); await loadSubs();
+  } catch (error) {
+    message.classList.add("error"); message.textContent = error.message;
+  }
 });
 
 $("logoutButton").addEventListener("click", () => { sessionStorage.removeItem(tokenKey); location.reload(); });
