@@ -794,7 +794,51 @@ def _affiliate_from_request(request: Request):
 @app.get("/api/affiliate/me")
 def api_affiliate_me(request: Request):
     affiliate = _affiliate_from_request(request)
-    return {"affiliate": affiliate, **affiliates.affiliate_summary(affiliate["id"])}
+    return {"affiliate": affiliate, "can_recruit": affiliate.get("parent_id") is None,
+            **affiliates.affiliate_summary(affiliate["id"])}
+
+
+class SubAffiliateCreateReq(BaseModel):
+    name: str
+    email: str = ""
+    code: str | None = None
+    commission_rate: float = 0.0
+
+
+class SubAffiliateUpdateReq(BaseModel):
+    active: bool | None = None
+    commission_rate: float | None = None
+
+
+@app.get("/api/affiliate/subs")
+def api_affiliate_subs(request: Request):
+    affiliate = _affiliate_from_request(request)
+    return {"subs": affiliates.list_sub_affiliates(affiliate["id"])}
+
+
+@app.post("/api/affiliate/subs")
+def api_affiliate_create_sub(body: SubAffiliateCreateReq, request: Request):
+    affiliate = _affiliate_from_request(request)
+    try:
+        return affiliates.create_sub_affiliate(affiliate["id"], body.name, body.email,
+                                               body.code, body.commission_rate)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "推广码已被使用") from None
+
+
+@app.patch("/api/affiliate/subs/{sub_id}")
+def api_affiliate_update_sub(sub_id: int, body: SubAffiliateUpdateReq, request: Request):
+    affiliate = _affiliate_from_request(request)
+    try:
+        sub = affiliates.update_sub_affiliate(affiliate["id"], sub_id, active=body.active,
+                                              commission_rate=body.commission_rate)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    if not sub:
+        raise HTTPException(404, "下级推广员不存在")
+    return sub
 
 
 @app.post("/api/affiliate/withdrawals")
