@@ -43,7 +43,8 @@ async function loadPortal() {
       $("subRate").max = data.affiliate.commission_rate;
       await loadSubs();
     }
-    $("affiliateName").textContent = `${data.affiliate.name} · 推广码 ${data.affiliate.code}`;
+    $("affiliateName").hidden = !data.can_recruit;
+    $("affiliateName").textContent = data.can_recruit ? `${data.affiliate.name} · 推广码 ${data.affiliate.code}` : "";
     $("pendingTotal").textContent = money(data.pending_cents);
     $("availableTotal").textContent = money(data.available_cents);
     $("paidTotal").textContent = money(data.paid_cents);
@@ -100,7 +101,7 @@ $("subForm").addEventListener("submit", async (event) => {
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({name: $("subName").value.trim(), commission_rate: Number($("subRate").value)})});
     message.classList.remove("error");
-    message.textContent = `已创建「${sub.name}」。推广链接：${refUrl(sub.code)}　登录令牌（仅显示一次，请转交对方）：${sub.portal_token}`;
+    message.textContent = `已创建「${sub.name}」。推广链接：${refUrl(sub.code)}　推广后台：${location.origin}/affiliate　登录令牌（仅显示一次，请转交对方）：${sub.portal_token}`;
     event.target.reset(); await loadSubs();
   } catch (error) {
     message.classList.add("error"); message.textContent = error.message;
